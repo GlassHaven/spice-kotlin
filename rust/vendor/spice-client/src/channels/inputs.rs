@@ -75,6 +75,13 @@ impl MotionFlow {
         self.pending.lock().unwrap().take()
     }
 
+    /// Read any parked pointer target without consuming it, so relative deltas
+    /// arriving while the ack window is full accumulate onto the parked target
+    /// instead of overwriting previous deltas (#608).
+    pub fn peek_pending(&self) -> Option<(i32, i32)> {
+        *self.pending.lock().unwrap()
+    }
+
     /// Park a target for the ack handler to flush later (used when a snap
     /// exceeded the window and only part of it could be sent).
     pub fn park_pending(&self, x: i32, y: i32) {
@@ -651,6 +658,69 @@ fn split_motion(dx: i32, dy: i32) -> PointerMovement {
     }
 }
 
+/// Steps an unclamped relative `(dx, dy)` movement in `SPICE_MOUSE_MODE_SERVER`
+/// (#608), preserving the first delta (`origin` seeded at `(0, 0)` rather than
+/// dropped via `None -> (0, 0)`), allowing arbitrary negative coordinates so
+/// touchpad swipes never clamp against `[0, fbWidth - 1]`, and accumulating
+/// onto any `MotionFlow` parked target when the ack window is full.
+pub(crate) fn step_relative_pointer(
+    dx: i32,
+    dy: i32,
+    flow: &MotionFlow,
+    last: &std::sync::Mutex<Option<(i32, i32)>>,
+) -> Vec<(u16, Vec<u8>)> {
+    if dx == 0 && dy == 0 {
+        return Vec::new();
+    }
+    let mut guard = last.lock().unwrap();
+    let origin = guard.unwrap_or((0, 0));
+    if guard.is_none() {
+        *guard = Some(origin);
+    }
+    let base = flow.peek_pending().unwrap_or(origin);
+    let tx = base.0.saturating_add(dx);
+    let ty = base.1.saturating_add(dy);
+    let mv = encode_pointer(SPICE_MOUSE_MODE_SERVER, tx, ty, Some(origin));
+    if !flow.try_acquire_n(mv.packets.len() as u32, tx, ty) {
+        return Vec::new();
+    }
+    if !mv.complete {
+        flow.park_pending(tx, ty);
+    }
+    *guard = Some(if mv.complete {
+        (tx, ty)
+    } else {
+        (origin.0 + mv.reached.0, origin.1 + mv.reached.1)
+    });
+    mv.packets
+}
+
+/// Flushes any parked pointer movement ahead of a mouse button press/release so
+/// clicks land at the end of an in-flight swipe rather than overtaking parked
+/// deltas (#608).
+pub(crate) fn flush_pending_before_button(
+    mode: u32,
+    flow: &MotionFlow,
+    last: &std::sync::Mutex<Option<(i32, i32)>>,
+) -> Vec<(u16, Vec<u8>)> {
+    let Some((tx, ty)) = flow.take_pending() else {
+        return Vec::new();
+    };
+    let mut guard = last.lock().unwrap();
+    let prev = *guard;
+    let mv = encode_pointer(mode, tx, ty, prev);
+    if !mv.complete {
+        flow.park_pending(tx, ty);
+    }
+    *guard = Some(if mv.complete {
+        (tx, ty)
+    } else {
+        let (px, py) = prev.unwrap_or((0, 0));
+        (px + mv.reached.0, py + mv.reached.1)
+    });
+    mv.packets
+}
+
 /// Encodes a mouse press/release: `{ u8 button; u16 buttons_state }`.
 pub(crate) fn encode_mouse_button(button: MouseButton, pressed: bool) -> (u16, Vec<u8>) {
     let ty = if pressed {
@@ -946,5 +1016,54 @@ mod motion_flow_tests {
         // Nothing parked now; an ack yields no flush.
         flow.on_ack();
         assert_eq!(flow.take_pending(), None);
+    }
+
+    #[test]
+    fn step_relative_pointer_preserves_first_negative_delta_without_clamping() {
+        let flow = MotionFlow::default();
+        let last = std::sync::Mutex::new(None);
+        let pkts = step_relative_pointer(-60, -40, &flow, &last);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].0, SPICE_MSGC_INPUTS_MOUSE_MOTION);
+        assert_eq!(&pkts[0].1[0..4], &(-60i32).to_le_bytes());
+        assert_eq!(&pkts[0].1[4..8], &(-40i32).to_le_bytes());
+        assert_eq!(*last.lock().unwrap(), Some((-60, -40)));
+
+        // Further up/left swipe continues into negative coordinates rather than hitting 0.
+        let pkts2 = step_relative_pointer(-200, -150, &flow, &last);
+        assert_eq!(pkts2.len(), 2);
+        let sum: (i32, i32) = pkts2
+            .iter()
+            .map(|(_, d)| {
+                (
+                    i32::from_le_bytes([d[0], d[1], d[2], d[3]]),
+                    i32::from_le_bytes([d[4], d[5], d[6], d[7]]),
+                )
+            })
+            .fold((0, 0), |(ax, ay), (dx, dy)| (ax + dx, ay + dy));
+        assert_eq!(sum, (-200, -150));
+        assert_eq!(*last.lock().unwrap(), Some((-260, -190)));
+    }
+
+    #[test]
+    fn step_relative_pointer_accumulates_while_window_full_and_flushes_before_button() {
+        let flow = MotionFlow::default();
+        let last = std::sync::Mutex::new(Some((0, 0)));
+        for i in 0..MOTION_OUTSTANDING_LIMIT {
+            assert!(flow.try_acquire(i as i32, 0));
+        }
+
+        // Window is full: both deltas park and accumulate rather than overwriting.
+        assert!(step_relative_pointer(-20, -10, &flow, &last).is_empty());
+        assert!(step_relative_pointer(-15, -5, &flow, &last).is_empty());
+        assert_eq!(flow.peek_pending(), Some((-35, -15)));
+
+        // Clicking flushes the combined (-35, -15) delta ahead of the button press.
+        let flushed = flush_pending_before_button(SPICE_MOUSE_MODE_SERVER, &flow, &last);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(&flushed[0].1[0..4], &(-35i32).to_le_bytes());
+        assert_eq!(&flushed[0].1[4..8], &(-15i32).to_le_bytes());
+        assert_eq!(*last.lock().unwrap(), Some((-35, -15)));
+        assert_eq!(flow.peek_pending(), None);
     }
 }

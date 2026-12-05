@@ -101,6 +101,14 @@ pub trait CursorCallback: Send + Sync {
     fn on_cursor(&self, cursor: CursorData);
 }
 
+/// Notified when the SPICE server announces or updates its mouse mode (#608).
+/// `server_mode == true` means `SPICE_MOUSE_MODE_SERVER` (relative PS/2 deltas;
+/// absolute positions ignored).
+#[uniffi::export(with_foreign)]
+pub trait MouseModeCallback: Send + Sync {
+    fn on_mouse_mode(&self, server_mode: bool);
+}
+
 /// Lifecycle + error surface, mirroring RDP's `SessionCallback`.
 #[uniffi::export(with_foreign)]
 pub trait SessionCallback: Send + Sync {
@@ -116,6 +124,7 @@ pub struct SpiceClient {
     inner: Mutex<Option<Arc<SpiceClientShared>>>,
     frame_cb: Mutex<Option<Arc<dyn FrameCallback>>>,
     cursor_cb: Mutex<Option<Arc<dyn CursorCallback>>>,
+    mouse_mode_cb: Mutex<Option<Arc<dyn MouseModeCallback>>>,
     session_cb: Mutex<Option<Arc<dyn SessionCallback>>>,
 }
 
@@ -135,6 +144,7 @@ impl SpiceClient {
             inner: Mutex::new(None),
             frame_cb: Mutex::new(None),
             cursor_cb: Mutex::new(None),
+            mouse_mode_cb: Mutex::new(None),
             session_cb: Mutex::new(None),
         })
     }
@@ -145,6 +155,10 @@ impl SpiceClient {
 
     pub fn set_cursor_callback(&self, cb: Arc<dyn CursorCallback>) {
         *self.cursor_cb.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_mouse_mode_callback(&self, cb: Arc<dyn MouseModeCallback>) {
+        *self.mouse_mode_cb.lock().unwrap() = Some(cb);
     }
 
     pub fn set_session_callback(&self, cb: Arc<dyn SessionCallback>) {
@@ -204,6 +218,18 @@ impl SpiceClient {
             }
         }
 
+        // Wire mouse-mode updates before the run loop takes the main channel lock (#608).
+        if let Some(cb) = self.mouse_mode_cb.lock().unwrap().clone() {
+            let res = self.rt.block_on(client.set_mouse_mode_callback(
+                move |server_mode: bool| {
+                    cb.on_mouse_mode(server_mode);
+                },
+            ));
+            if let Err(e) = res {
+                error!("set_mouse_mode_callback failed: {}", e);
+            }
+        }
+
         self.rt.block_on(client.start_event_loop()).map_err(|e| {
             error!("SPICE start_event_loop failed: {}", e);
             map_err(&e)
@@ -242,11 +268,27 @@ impl SpiceClient {
         }
     }
 
+    pub fn is_server_mouse_mode(&self) -> bool {
+        if let Some(client) = self.client() {
+            self.rt.block_on(client.is_server_mouse_mode())
+        } else {
+            false
+        }
+    }
+
     pub fn send_mouse_move(&self, x: i32, y: i32) {
         if let Some(client) = self.client() {
             let _ = self
                 .rt
                 .block_on(client.send_mouse_motion(PRIMARY_CHANNEL, x, y));
+        }
+    }
+
+    pub fn send_mouse_delta(&self, dx: i32, dy: i32) {
+        if let Some(client) = self.client() {
+            let _ = self
+                .rt
+                .block_on(client.send_mouse_delta(PRIMARY_CHANNEL, dx, dy));
         }
     }
 

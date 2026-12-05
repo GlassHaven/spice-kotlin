@@ -1,7 +1,8 @@
 use crate::channels::cursor::{CursorChannel, CursorShape};
 use crate::channels::display::DisplayChannel;
 use crate::channels::inputs::{
-    encode_key, encode_mouse_button, encode_pointer, InputsChannel, SPICE_MOUSE_MODE_SERVER,
+    encode_key, encode_mouse_button, encode_pointer, flush_pending_before_button,
+    step_relative_pointer, InputsChannel, SPICE_MOUSE_MODE_SERVER,
 };
 use crate::channels::main::MainChannel;
 use crate::channels::MouseButton;
@@ -965,6 +966,71 @@ impl SpiceClientShared {
             .await
     }
 
+    /// True when the SPICE server currently uses `SPICE_MOUSE_MODE_SERVER`
+    /// (relative PS/2 mouse deltas; absolute `MOUSE_POSITION` ignored, #608).
+    pub async fn is_server_mouse_mode(&self) -> bool {
+        let mode = {
+            let inner = self.inner.lock().await;
+            inner.mouse_mode.clone()
+        };
+        mode.load(std::sync::atomic::Ordering::Relaxed) == SPICE_MOUSE_MODE_SERVER
+    }
+
+    /// Registers a callback invoked immediately with any already-announced
+    /// mouse mode and whenever the main channel receives a mouse-mode update
+    /// (`true` = `SPICE_MOUSE_MODE_SERVER`, `false` = client/tablet mode, #608).
+    /// Must be called after `connect()` and before `start_event_loop()`.
+    pub async fn set_mouse_mode_callback<F>(&self, callback: F) -> Result<()>
+    where
+        F: Fn(bool) + Send + Sync + 'static,
+    {
+        let main_arc = {
+            let inner = self.inner.lock().await;
+            inner.main_channel.clone()
+        };
+        let Some(main_arc) = main_arc else {
+            return Err(SpiceError::Protocol("Main channel not connected".to_string()));
+        };
+        let mut main = main_arc.lock().await;
+        main.set_mouse_mode_callback(Arc::new(move |mode| {
+            callback(mode == SPICE_MOUSE_MODE_SERVER);
+        }));
+        Ok(())
+    }
+
+    /// Sends an unclamped relative `(dx, dy)` movement (#608).
+    ///
+    /// Unlike `send_mouse_motion` (which derives deltas by diffing absolute UI
+    /// coordinates that clamp at `[0, fbWidth - 1]`), touchpad gestures call
+    /// this directly in `SPICE_MOUSE_MODE_SERVER` so negative deltas never hit
+    /// a client-side `0` wall and the first swipe step is not lost.
+    pub async fn send_mouse_delta(&self, channel_id: u8, dx: i32, dy: i32) -> Result<()> {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let (mode, last, flow) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.mouse_mode.clone(),
+                inner.last_pointer.clone(),
+                inner.motion_flow.clone(),
+            )
+        };
+        if mode.load(std::sync::atomic::Ordering::Relaxed) == SPICE_MOUSE_MODE_SERVER {
+            let packets = step_relative_pointer(dx, dy, &flow, &last);
+            for msg in packets {
+                self.enqueue_input(channel_id, msg).await?;
+            }
+            return Ok(());
+        }
+        let next = {
+            let guard = last.lock().unwrap();
+            let (px, py) = guard.unwrap_or((0, 0));
+            (px.saturating_add(dx).max(0), py.saturating_add(dy).max(0))
+        };
+        self.send_mouse_motion(channel_id, next.0, next.1).await
+    }
+
     /// Sends a pointer movement, in whichever form the server asked for.
     ///
     /// SPICE picks the mode, not the client: a guest with an absolute pointing
@@ -1033,6 +1099,14 @@ impl SpiceClientShared {
         button: MouseButton,
         pressed: bool,
     ) -> Result<()> {
+        let flushed = {
+            let inner = self.inner.lock().await;
+            let mode = inner.mouse_mode.load(std::sync::atomic::Ordering::Relaxed);
+            flush_pending_before_button(mode, &inner.motion_flow, &inner.last_pointer)
+        };
+        for msg in flushed {
+            self.enqueue_input(channel_id, msg).await?;
+        }
         self.enqueue_input(channel_id, encode_mouse_button(button, pressed))
             .await
     }

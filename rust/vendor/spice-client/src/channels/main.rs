@@ -13,6 +13,7 @@ pub struct MainChannel {
     /// can see it. Shared rather than queried, so sending a pointer event
     /// never has to take this channel's lock. 0 = not yet announced.
     mouse_mode_sink: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    mouse_mode_cb: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
     /// Last mouse mode the server announced, kept so a sink attached AFTER
     /// the announcement still learns it. MAIN_INIT is handled inline during
     /// this channel's connect, before the client wires the sink — without
@@ -46,6 +47,7 @@ impl MainChannel {
             connection,
             session_id: None,
             mouse_mode_sink: None,
+            mouse_mode_cb: None,
             announced_mouse_mode: None,
         })
     }
@@ -73,6 +75,7 @@ impl MainChannel {
             connection,
             session_id: None,
             mouse_mode_sink: None,
+            mouse_mode_cb: None,
             announced_mouse_mode: None,
         })
     }
@@ -99,6 +102,7 @@ impl MainChannel {
             connection,
             session_id: None,
             mouse_mode_sink: None,
+            mouse_mode_cb: None,
             announced_mouse_mode: None,
         })
     }
@@ -110,6 +114,16 @@ impl MainChannel {
             sink.store(mode, std::sync::atomic::Ordering::Relaxed);
         }
         self.mouse_mode_sink = Some(sink);
+    }
+
+    /// Registers a listener notified immediately with any already-announced
+    /// mouse mode and whenever `SPICE_MSG_MAIN_INIT` or `SPICE_MSG_MAIN_MOUSE_MODE`
+    /// updates it (#608).
+    pub fn set_mouse_mode_callback(&mut self, cb: std::sync::Arc<dyn Fn(u32) + Send + Sync>) {
+        if let Some(mode) = self.announced_mouse_mode {
+            cb(mode);
+        }
+        self.mouse_mode_cb = Some(cb);
     }
 
     pub fn get_session_id(&self) -> Option<u32> {
@@ -448,6 +462,9 @@ impl Channel for MainChannel {
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
+                if let Some(cb) = &self.mouse_mode_cb {
+                    cb(init_msg.current_mouse_mode);
+                }
 
                 // NOTE: The debug server rejects SPICE_MSGC_MAIN_CLIENT_INFO (type 101)
                 // with "invalid message type". This might be because:
@@ -478,12 +495,13 @@ impl Channel for MainChannel {
                 // wants RELATIVE deltas, CLIENT (2) absolute positions. Sending
                 // the wrong one is silent — the guest pointer simply never
                 // moves (#549), so this value has to reach the send path.
-                self.announced_mouse_mode = Some(u32::from(mouse_mode.current_mode));
+                let next_mode = u32::from(mouse_mode.current_mode);
+                self.announced_mouse_mode = Some(next_mode);
                 if let Some(sink) = &self.mouse_mode_sink {
-                    sink.store(
-                        u32::from(mouse_mode.current_mode),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    sink.store(next_mode, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(cb) = &self.mouse_mode_cb {
+                    cb(next_mode);
                 }
             }
             x if x == MainChannelMessage::MultiMediaTime as u16 => {
