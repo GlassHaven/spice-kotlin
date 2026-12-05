@@ -854,6 +854,8 @@ internal open class UniffiVTableCallbackInterfaceSessionCallback(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -942,6 +944,8 @@ internal interface UniffiLib : Library {
     fun uniffi_spice_transport_fn_method_spiceclient_set_frame_callback(`ptr`: Pointer,`cb`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_spice_transport_fn_method_spiceclient_set_mouse_mode_callback(`ptr`: Pointer,`cb`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_spice_transport_fn_method_spiceclient_set_preferred_compression(`ptr`: Pointer,`compression`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_spice_transport_fn_method_spiceclient_set_session_callback(`ptr`: Pointer,`cb`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1093,6 +1097,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_spice_transport_checksum_method_spiceclient_set_mouse_mode_callback(
     ): Short
+    fun uniffi_spice_transport_checksum_method_spiceclient_set_preferred_compression(
+    ): Short
     fun uniffi_spice_transport_checksum_method_spiceclient_set_session_callback(
     ): Short
     fun uniffi_spice_transport_checksum_constructor_spiceclient_new(
@@ -1166,6 +1172,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_spice_transport_checksum_method_spiceclient_set_mouse_mode_callback() != 29000.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_spice_transport_checksum_method_spiceclient_set_preferred_compression() != 28726.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_spice_transport_checksum_method_spiceclient_set_session_callback() != 63339.toShort()) {
@@ -2760,6 +2769,11 @@ public interface SpiceClientInterface {
     
     fun `setMouseModeCallback`(`cb`: MouseModeCallback)
     
+    /**
+     * Set preferred SPICE image compression before or during a session (#607).
+     */
+    fun `setPreferredCompression`(`compression`: SpiceCompression)
+    
     fun `setSessionCallback`(`cb`: SessionCallback)
     
     companion object
@@ -2996,6 +3010,20 @@ open class SpiceClient: Disposable, AutoCloseable, SpiceClientInterface {
     
     
 
+    
+    /**
+     * Set preferred SPICE image compression before or during a session (#607).
+     */override fun `setPreferredCompression`(`compression`: SpiceCompression)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_spice_transport_fn_method_spiceclient_set_preferred_compression(
+        it, FfiConverterTypeSpiceCompression.lower(`compression`),_status)
+}
+    }
+    
+    
+
     override fun `setSessionCallback`(`cb`: SessionCallback)
         = 
     callWithPointer {
@@ -3205,6 +3233,45 @@ public object FfiConverterTypeMouseButton: FfiConverterRustBuffer<MouseButton> {
     override fun allocationSize(value: MouseButton) = 4UL
 
     override fun write(value: MouseButton, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * Client-requested SPICE still-image compression mode (#607).
+ */
+
+enum class SpiceCompression {
+    
+    AUTO,
+    OFF,
+    AUTO_GLZ,
+    AUTO_LZ,
+    QUIC,
+    GLZ,
+    LZ,
+    LZ4;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSpiceCompression: FfiConverterRustBuffer<SpiceCompression> {
+    override fun read(buf: ByteBuffer) = try {
+        SpiceCompression.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: SpiceCompression) = 4UL
+
+    override fun write(value: SpiceCompression, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }

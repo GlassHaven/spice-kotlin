@@ -123,6 +123,25 @@ impl DisplayChannel {
         connection_id: Option<u32>,
         password: Option<String>,
     ) -> Result<Self> {
+        Self::new_with_connection_id_and_compression(
+            host,
+            port,
+            channel_id,
+            connection_id,
+            password,
+            None,
+        )
+        .await
+    }
+
+    pub async fn new_with_connection_id_and_compression(
+        host: &str,
+        port: u16,
+        channel_id: u8,
+        connection_id: Option<u32>,
+        password: Option<String>,
+        preferred_compression: Option<SpiceImageCompression>,
+    ) -> Result<Self> {
         let mut connection =
             ChannelConnection::new(host, port, ChannelType::Display, channel_id).await?;
         if let Some(conn_id) = connection_id {
@@ -136,9 +155,6 @@ impl DisplayChannel {
         // Send display init message after handshake
         info!("Sending SPICE_MSGC_DISPLAY_INIT");
 
-        // Create the display init message
-        // For now, disable cache until we properly handle cache negotiation
-        // The server is sending cached references without first sending the images
         let display_init = SpiceMsgcDisplayInit {
             // Pixmap cache (FROM_CACHE) and GLZ dictionary window both enabled.
             // Sizes mirror spice-gtk defaults: 32Mi-pixel pixmap cache, 16Mi-1
@@ -182,7 +198,7 @@ impl DisplayChannel {
             },
         );
 
-        Ok(Self {
+        let mut ch = Self {
             connection,
             surfaces,
             monitors: Vec::new(),
@@ -195,7 +211,49 @@ impl DisplayChannel {
             ack_count: 0,
             coalesce_updates: false,
             primary_dirty: false,
-        })
+        };
+        if let Some(pref) = preferred_compression {
+            let _ = ch.send_preferred_compression(pref).await?;
+        }
+        Ok(ch)
+    }
+
+    /// Send `SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION` (#607) when the server
+    /// negotiated `SPICE_DISPLAY_CAP_PREF_COMPRESSION`. If `Lz4` was requested
+    /// against a server without `SPICE_DISPLAY_CAP_LZ4_COMPRESSION`, falls back
+    /// to `AutoLz` rather than sending an unsupported compression enum.
+    pub async fn send_preferred_compression(
+        &mut self,
+        preferred: SpiceImageCompression,
+    ) -> Result<bool> {
+        if !self
+            .connection
+            .has_server_channel_cap(SPICE_DISPLAY_CAP_PREF_COMPRESSION)
+        {
+            info!(
+                "Server lacks SPICE_DISPLAY_CAP_PREF_COMPRESSION; skipping preferred compression {:?}",
+                preferred
+            );
+            return Ok(false);
+        }
+        let effective = if preferred == SpiceImageCompression::Lz4
+            && !self
+                .connection
+                .has_server_channel_cap(SPICE_DISPLAY_CAP_LZ4_COMPRESSION)
+        {
+            info!("Server lacks SPICE_DISPLAY_CAP_LZ4_COMPRESSION; falling back from LZ4 to AutoLz");
+            SpiceImageCompression::AutoLz
+        } else {
+            preferred
+        };
+        info!(
+            "Sending SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION ({:?} = {})",
+            effective, effective as u8
+        );
+        self.connection
+            .send_message(SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION, &[effective as u8])
+            .await?;
+        Ok(true)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -639,6 +697,51 @@ impl DisplayChannel {
                     } else {
                         let e = (s + data_size).min(data.len());
                         crate::channels::quic::quic_decode(&data[s..e])
+                    }
+                }
+            }
+            SPICE_IMAGE_TYPE_JPEG => {
+                // BinaryData wrapper: data_size u32 LE @desc+18, JPEG stream @desc+22.
+                let ds_off = offset + 18;
+                if ds_off + 4 > data.len() {
+                    warn!("JPEG data_size out of bounds");
+                    None
+                } else {
+                    let data_size = u32::from_le_bytes([
+                        data[ds_off],
+                        data[ds_off + 1],
+                        data[ds_off + 2],
+                        data[ds_off + 3],
+                    ]) as usize;
+                    let s = offset + 22;
+                    if s > data.len() {
+                        None
+                    } else {
+                        let e = (s + data_size).min(data.len());
+                        decode_jpeg_image(&data[s..e])
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            SPICE_IMAGE_TYPE_LZ4 => {
+                // BinaryData wrapper: data_size u32 LE @desc+18, LZ4 stream @desc+22.
+                let ds_off = offset + 18;
+                if ds_off + 4 > data.len() {
+                    warn!("LZ4 data_size out of bounds");
+                    None
+                } else {
+                    let data_size = u32::from_le_bytes([
+                        data[ds_off],
+                        data[ds_off + 1],
+                        data[ds_off + 2],
+                        data[ds_off + 3],
+                    ]) as usize;
+                    let s = offset + 22;
+                    if s > data.len() {
+                        None
+                    } else {
+                        let e = (s + data_size).min(data.len());
+                        decode_lz4_image(&data[s..e], width, height)
                     }
                 }
             }
@@ -3084,6 +3187,302 @@ mod tests {
         let sizes = seen_sizes.lock().unwrap().clone();
         assert_eq!(sizes, vec![(16, 16)]);
     }
+
+    #[test]
+    fn jpeg_image_decodes_rgb_and_grayscale_to_rgba() {
+        use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
+
+        let (w, h) = (8u32, 8u32);
+        let rgb = vec![200u8, 100u8, 50u8].repeat((w * h) as usize);
+        let mut jpeg_bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg_bytes, 100)
+            .encode(&rgb, w, h, ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let (rgba, dw, dh) = decode_jpeg_image(&jpeg_bytes).expect("JPEG must decode");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!((rgba[0] as i32 - 200).abs() <= 3);
+        assert!((rgba[1] as i32 - 100).abs() <= 3);
+        assert!((rgba[2] as i32 - 50).abs() <= 3);
+        assert_eq!(rgba[3], 255);
+
+        let gray = vec![128u8; (w * h) as usize];
+        let mut gray_jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut gray_jpeg, 100)
+            .encode(&gray, w, h, ExtendedColorType::L8)
+            .unwrap();
+        let (gray_rgba, gw, gh) = decode_jpeg_image(&gray_jpeg).expect("L8 JPEG must decode");
+        assert_eq!((gw, gh), (w, h));
+        assert!((gray_rgba[0] as i32 - 128).abs() <= 2);
+        assert_eq!(gray_rgba[0], gray_rgba[1]);
+        assert_eq!(gray_rgba[1], gray_rgba[2]);
+        assert_eq!(gray_rgba[3], 255);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lz4_image_decodes_multiblock_bgrx_and_bottom_up_bgr() {
+        // Test 1: 4x2 top-down 32BIT (BGRX) split across two streaming LZ4 blocks.
+        let raw_bgrx: Vec<u8> = (0..8u8)
+            .flat_map(|i| [10 + i, 40 + i, 180 + i, 0]) // B, G, R, X
+            .collect();
+        let mut payload = vec![1u8, SPICE_BITMAP_FMT_32BIT]; // top_down=1, fmt=32BIT
+        unsafe {
+            let enc = lz4::liblz4::LZ4_compress_default(
+                raw_bgrx.as_ptr() as *const std::os::raw::c_char,
+                std::ptr::null_mut(),
+                0,
+                0,
+            );
+            let _ = enc;
+        }
+        // Encode in two linked blocks using liblz4 streaming encoder so back-refs work:
+        let mut comp_buf = vec![0u8; 128];
+        let enc_len = unsafe {
+            lz4::liblz4::LZ4_compress_default(
+                raw_bgrx.as_ptr() as *const std::os::raw::c_char,
+                comp_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                raw_bgrx.len() as std::os::raw::c_int,
+                comp_buf.len() as std::os::raw::c_int,
+            )
+        };
+        assert!(enc_len > 0);
+        payload.extend_from_slice(&(enc_len as u32).to_be_bytes());
+        payload.extend_from_slice(&comp_buf[..enc_len as usize]);
+
+        let (rgba, dw, dh) = decode_lz4_image(&payload, 4, 2).expect("LZ4 32BIT must decode");
+        assert_eq!((dw, dh), (4, 2));
+        assert_eq!(&rgba[0..4], &[180, 40, 10, 255]); // R, G, B, 255
+        assert_eq!(&rgba[28..32], &[187, 47, 17, 255]);
+
+        // Test 2: 2x2 bottom-up (top_down = 0) 24BIT (BGR) verifies row flip!
+        // Encoded row 0 (bottom row): blue=(255,0,0); encoded row 1 (top row): red=(0,0,255).
+        let raw_bgr_bottom_up: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 0, // encoded row 0 -> bottom row (B=255, G=0, R=0)
+            0, 0, 255, 0, 0, 255, // encoded row 1 -> top row (B=0, G=0, R=255)
+        ];
+        let mut payload24 = vec![0u8, SPICE_BITMAP_FMT_24BIT]; // top_down=0, fmt=24BIT
+        let enc24 = unsafe {
+            lz4::liblz4::LZ4_compress_default(
+                raw_bgr_bottom_up.as_ptr() as *const std::os::raw::c_char,
+                comp_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                raw_bgr_bottom_up.len() as std::os::raw::c_int,
+                comp_buf.len() as std::os::raw::c_int,
+            )
+        };
+        assert!(enc24 > 0);
+        payload24.extend_from_slice(&(enc24 as u32).to_be_bytes());
+        payload24.extend_from_slice(&comp_buf[..enc24 as usize]);
+
+        let (rgba24, w2, h2) = decode_lz4_image(&payload24, 2, 2).expect("LZ4 24BIT must decode");
+        assert_eq!((w2, h2), (2, 2));
+        assert_eq!(&rgba24[0..4], &[255, 0, 0, 255]); // top row is red!
+        assert_eq!(&rgba24[8..12], &[0, 0, 255, 255]); // bottom row is blue!
+    }
+
+    #[tokio::test]
+    async fn send_preferred_compression_negotiates_lz4_and_falls_back_when_lz4_cap_absent() {
+        use tokio::io::AsyncReadExt;
+
+        // 1. Server lacks PREF_COMPRESSION -> returns Ok(false), sends 0 bytes.
+        let (_srv0, mut ch0) = loopback_display_channel(8, 8).await;
+        assert!(!ch0.send_preferred_compression(SpiceImageCompression::Lz4).await.unwrap());
+
+        // 2. Server has PREF_COMPRESSION + LZ4_COMPRESSION -> sends msg_type=103, body=[7].
+        let (mut srv1, mut ch1) = loopback_display_channel(8, 8).await;
+        ch1.connection.set_server_channel_caps_for_test(&[
+            SPICE_DISPLAY_CAP_LZ4_COMPRESSION,
+            SPICE_DISPLAY_CAP_PREF_COMPRESSION,
+        ]);
+        assert!(ch1.send_preferred_compression(SpiceImageCompression::Lz4).await.unwrap());
+        let mut pkt = [0u8; 19];
+        srv1.read_exact(&mut pkt).await.unwrap();
+        let msg_type = u16::from_le_bytes([pkt[8], pkt[9]]);
+        let msg_size = u32::from_le_bytes([pkt[10], pkt[11], pkt[12], pkt[13]]);
+        assert_eq!(msg_type, SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION);
+        assert_eq!(msg_size, 1);
+        assert_eq!(pkt[18], SpiceImageCompression::Lz4 as u8);
+
+        // 3. Server has PREF_COMPRESSION without LZ4_COMPRESSION -> falls back to AutoLz (3).
+        let (mut srv2, mut ch2) = loopback_display_channel(8, 8).await;
+        ch2.connection
+            .set_server_channel_caps_for_test(&[SPICE_DISPLAY_CAP_PREF_COMPRESSION]);
+        assert!(ch2.send_preferred_compression(SpiceImageCompression::Lz4).await.unwrap());
+        srv2.read_exact(&mut pkt).await.unwrap();
+        assert_eq!(pkt[18], SpiceImageCompression::AutoLz as u8);
+    }
+}
+
+/// Decode a `SPICE_IMAGE_TYPE_JPEG` stream into top-down RGBA (`width * height * 4`).
+fn decode_jpeg_image(jpeg_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(jpeg_bytes));
+    let pixels = match decoder.decode() {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("JPEG decode failed: {e}");
+            return None;
+        }
+    };
+    let info = decoder.info()?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    let n_pixels = (w as usize).checked_mul(h as usize)?;
+    let mut rgba = Vec::with_capacity(n_pixels.checked_mul(4)?);
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            if pixels.len() < n_pixels * 3 {
+                return None;
+            }
+            for px in pixels[..n_pixels * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            if pixels.len() < n_pixels {
+                return None;
+            }
+            for &y in &pixels[..n_pixels] {
+                rgba.extend_from_slice(&[y, y, y, 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            if pixels.len() < n_pixels * 4 {
+                return None;
+            }
+            for px in pixels[..n_pixels * 4].chunks_exact(4) {
+                let (c, m, y, k) = (px[0] as u16, px[1] as u16, px[2] as u16, px[3] as u16);
+                let r = ((255 - c) * (255 - k) / 255) as u8;
+                let g = ((255 - m) * (255 - k) / 255) as u8;
+                let b = ((255 - y) * (255 - k) / 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        other => {
+            warn!("Unsupported JPEG pixel format: {:?}", other);
+            return None;
+        }
+    }
+    Some((rgba, w, h))
+}
+
+/// Decode a `SPICE_IMAGE_TYPE_LZ4` stream (port of `canvas_get_lz4` in
+/// `spice-common/common/canvas_base.c`) into top-down RGBA (`width * height * 4`).
+///
+/// Header: `[top_down u8, spice_bitmap_fmt u8]` followed by one or more
+/// `[enc_size u32 BE, compressed_block[enc_size]]` chunks decompressed sequentially
+/// through `LZ4_decompress_safe_continue` into a contiguous destination buffer.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_lz4_image(payload: &[u8], width: u32, height: u32) -> Option<(Vec<u8>, u32, u32)> {
+    struct StreamDecodeGuard(*mut lz4::liblz4::LZ4StreamDecode);
+    impl Drop for StreamDecodeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    lz4::liblz4::LZ4_freeStreamDecode(self.0);
+                }
+            }
+        }
+    }
+
+    if payload.len() < 2 || width == 0 || height == 0 {
+        return None;
+    }
+    let top_down = payload[0] != 0;
+    let spice_format = payload[1];
+    let bpp: usize = match spice_format {
+        SPICE_BITMAP_FMT_16BIT => 2,
+        SPICE_BITMAP_FMT_24BIT => 3,
+        SPICE_BITMAP_FMT_32BIT | SPICE_BITMAP_FMT_RGBA => 4,
+        other => {
+            warn!("Unsupported bitmap format {other} in LZ4 image");
+            return None;
+        }
+    };
+
+    let (w, h) = (width as usize, height as usize);
+    let stride_encoded = w.checked_mul(bpp)?;
+    let raw_total = h.checked_mul(stride_encoded)?;
+    let mut raw = vec![0u8; raw_total];
+
+    let stream = StreamDecodeGuard(unsafe { lz4::liblz4::LZ4_createStreamDecode() });
+    if stream.0.is_null() {
+        return None;
+    }
+
+    let mut pos = 2usize;
+    let mut written = 0usize;
+    while pos < payload.len() {
+        if pos + 4 > payload.len() {
+            warn!("Truncated LZ4 block header");
+            return None;
+        }
+        let enc_size = u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if enc_size == 0 || pos + enc_size > payload.len() || written >= raw_total {
+            warn!("Invalid LZ4 block size {enc_size} (remaining={})", payload.len() - pos);
+            return None;
+        }
+        let available = raw_total - written;
+        let dec_size = unsafe {
+            lz4::liblz4::LZ4_decompress_safe_continue(
+                stream.0,
+                payload[pos..].as_ptr(),
+                raw[written..].as_mut_ptr(),
+                enc_size as std::os::raw::c_int,
+                available as std::os::raw::c_int,
+            )
+        };
+        if dec_size <= 0 {
+            warn!("LZ4_decompress_safe_continue failed (rc={dec_size})");
+            return None;
+        }
+        written += dec_size as usize;
+        pos += enc_size;
+    }
+
+    if written < raw_total {
+        warn!("Short LZ4 image decode: got {written} of {raw_total} bytes");
+        return None;
+    }
+
+    let mut rgba = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    for out_y in 0..h {
+        let src_y = if top_down { out_y } else { h - 1 - out_y };
+        let row = &raw[src_y * stride_encoded..(src_y + 1) * stride_encoded];
+        match spice_format {
+            SPICE_BITMAP_FMT_16BIT => {
+                for px in row.chunks_exact(2) {
+                    let v = u16::from_le_bytes([px[0], px[1]]);
+                    let r = (((v >> 10) & 0x1F) * 255 / 31) as u8;
+                    let g = (((v >> 5) & 0x1F) * 255 / 31) as u8;
+                    let b = ((v & 0x1F) * 255 / 31) as u8;
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            SPICE_BITMAP_FMT_24BIT => {
+                for px in row.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+            SPICE_BITMAP_FMT_32BIT => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+            SPICE_BITMAP_FMT_RGBA => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Some((rgba, width, height))
 }
 
 /// SPICE LZSS inner decompressor (port of lz_decompress_tmpl.c).

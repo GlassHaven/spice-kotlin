@@ -331,6 +331,7 @@ pub const SPICE_DISPLAY_CAP_COMPOSITE: u32 = 2;
 pub const SPICE_DISPLAY_CAP_A8_SURFACE: u32 = 3;
 pub const SPICE_DISPLAY_CAP_STREAM_REPORT: u32 = 4;
 pub const SPICE_DISPLAY_CAP_LZ4_COMPRESSION: u32 = 5;
+pub const SPICE_DISPLAY_CAP_PREF_COMPRESSION: u32 = 6;
 pub const SPICE_DISPLAY_CAP_PREF_COMPRESSION_SETTING: u32 = 6;
 pub const SPICE_DISPLAY_CAP_GL_SCANOUT: u32 = 7;
 pub const SPICE_DISPLAY_CAP_MULTI_CODEC: u32 = 8;
@@ -347,8 +348,24 @@ pub const SPICE_MAIN_CAP_NAME_AND_UUID: u32 = 1;
 pub const SPICE_MAIN_CAP_AGENT_CONNECTED_TOKENS: u32 = 2;
 pub const SPICE_MAIN_CAP_SEAMLESS_MIGRATE: u32 = 3;
 
-// Client to server display channel messages
+// Client to server display channel messages (spice/enums.h)
 pub const SPICE_MSGC_DISPLAY_INIT: u16 = 101;
+pub const SPICE_MSGC_DISPLAY_STREAM_REPORT: u16 = 102;
+pub const SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION: u16 = 103;
+
+/// Preferred image compression requested by the client via
+/// `SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION` (`spice/enums.h` `SpiceImageCompression`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SpiceImageCompression {
+    Off = 1,
+    AutoGlz = 2,
+    AutoLz = 3,
+    Quic = 4,
+    Glz = 5,
+    Lz = 6,
+    Lz4 = 7,
+}
 
 // Display init message structure
 // Based on spice-protocol/spice/protocol.h

@@ -7,7 +7,7 @@ use crate::channels::inputs::{
 use crate::channels::main::MainChannel;
 use crate::channels::MouseButton;
 use crate::error::{Result, SpiceError};
-use crate::protocol::ChannelType;
+use crate::protocol::{ChannelType, SpiceImageCompression};
 use crate::utils::sleep;
 use crate::video::{create_video_output, VideoOutput};
 use instant::Duration;
@@ -38,6 +38,7 @@ pub struct SpiceClientInner {
     #[cfg(target_arch = "wasm32")]
     session_id: String,
     password: Option<String>,
+    preferred_compression: Option<SpiceImageCompression>,
     main_channel: Option<Arc<Mutex<MainChannel>>>,
     display_channels: HashMap<u8, Arc<Mutex<DisplayChannel>>>,
     inputs_channels: HashMap<u8, Arc<Mutex<InputsChannel>>>,
@@ -119,6 +120,7 @@ impl SpiceClientShared {
                 #[cfg(target_arch = "wasm32")]
                 session_id: format!("spice-{}", Date::now() as u64),
                 password: None,
+                preferred_compression: None,
                 main_channel: None,
                 mouse_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 last_pointer: Arc::new(std::sync::Mutex::new(None)),
@@ -207,6 +209,7 @@ impl SpiceClientShared {
                 auth_token,
                 session_id,
                 password: None,
+                preferred_compression: None,
                 main_channel: None,
                 mouse_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 last_pointer: Arc::new(std::sync::Mutex::new(None)),
@@ -246,6 +249,33 @@ impl SpiceClientShared {
     pub async fn set_password(&mut self, password: String) {
         let mut inner = self.inner.lock().await;
         inner.password = Some(password);
+    }
+
+    /// Set the client's preferred SPICE image compression (#607). Must be set
+    /// before `connect()` to take effect immediately on `DISPLAY_INIT`, or may
+    /// be called on a live session via `update_preferred_compression`.
+    pub async fn set_preferred_compression(&self, compression: Option<SpiceImageCompression>) {
+        let mut inner = self.inner.lock().await;
+        inner.preferred_compression = compression;
+    }
+
+    /// Send `SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION` on an active display channel (#607).
+    pub async fn send_preferred_compression(
+        &self,
+        channel_id: u8,
+        compression: SpiceImageCompression,
+    ) -> Result<bool> {
+        let dc = {
+            let mut inner = self.inner.lock().await;
+            inner.preferred_compression = Some(compression);
+            inner.display_channels.get(&channel_id).cloned()
+        };
+        if let Some(dc) = dc {
+            let mut guard = dc.lock().await;
+            guard.send_preferred_compression(compression).await
+        } else {
+            Ok(false)
+        }
     }
 
     /// Sets the canvas element for WASM rendering (WebAssembly only).
@@ -496,12 +526,13 @@ impl SpiceClientShared {
                         );
 
                         // According to SPICE protocol: non-main channels use session_id as connection_id
-                        let display_channel = DisplayChannel::new_with_connection_id(
+                        let display_channel = DisplayChannel::new_with_connection_id_and_compression(
                             &inner.host,
                             inner.port,
                             channel_id,
                             session_id,
                             inner.password.clone(),
+                            inner.preferred_compression,
                         )
                         .await?;
                         inner

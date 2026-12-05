@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use spice_client::{CursorShape, DisplaySurface, SpiceClientShared};
+use spice_client::{CursorShape, DisplaySurface, SpiceClientShared, SpiceImageCompression};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,6 +37,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = SpiceClientShared::new(host, port);
     if let Some(pw) = password {
         client.set_password(pw).await;
+    }
+    if let Ok(pref_str) = std::env::var("SPICE_PREF_COMPRESSION") {
+        let pref = match pref_str.to_ascii_lowercase().as_str() {
+            "off" => Some(SpiceImageCompression::Off),
+            "auto_glz" => Some(SpiceImageCompression::AutoGlz),
+            "auto_lz" => Some(SpiceImageCompression::AutoLz),
+            "quic" => Some(SpiceImageCompression::Quic),
+            "glz" => Some(SpiceImageCompression::Glz),
+            "lz" => Some(SpiceImageCompression::Lz),
+            "lz4" => Some(SpiceImageCompression::Lz4),
+            other => {
+                eprintln!("spice-cli: unknown SPICE_PREF_COMPRESSION='{other}'");
+                None
+            }
+        };
+        client.set_preferred_compression(pref).await;
     }
     let client = Arc::new(client);
 

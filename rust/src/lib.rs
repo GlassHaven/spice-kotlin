@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use log::{error, info};
 use spice_client::{
     CursorShape, DisplaySurface, MouseButton as SpiceMouseButton, SpiceClientShared,
+    SpiceImageCompression,
 };
 
 uniffi::setup_scaffolding!();
@@ -117,10 +118,39 @@ pub trait SessionCallback: Send + Sync {
     fn on_disconnected(&self);
 }
 
+/// Client-requested SPICE still-image compression mode (#607).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SpiceCompression {
+    Auto,
+    Off,
+    AutoGlz,
+    AutoLz,
+    Quic,
+    Glz,
+    Lz,
+    Lz4,
+}
+
+impl SpiceCompression {
+    fn to_wire(self) -> Option<SpiceImageCompression> {
+        match self {
+            SpiceCompression::Auto => None,
+            SpiceCompression::Off => Some(SpiceImageCompression::Off),
+            SpiceCompression::AutoGlz => Some(SpiceImageCompression::AutoGlz),
+            SpiceCompression::AutoLz => Some(SpiceImageCompression::AutoLz),
+            SpiceCompression::Quic => Some(SpiceImageCompression::Quic),
+            SpiceCompression::Glz => Some(SpiceImageCompression::Glz),
+            SpiceCompression::Lz => Some(SpiceImageCompression::Lz),
+            SpiceCompression::Lz4 => Some(SpiceImageCompression::Lz4),
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct SpiceClient {
     rt: tokio::runtime::Runtime,
     config: SpiceConfig,
+    preferred_compression: Mutex<SpiceCompression>,
     inner: Mutex<Option<Arc<SpiceClientShared>>>,
     frame_cb: Mutex<Option<Arc<dyn FrameCallback>>>,
     cursor_cb: Mutex<Option<Arc<dyn CursorCallback>>>,
@@ -141,12 +171,24 @@ impl SpiceClient {
         Arc::new(Self {
             rt,
             config,
+            preferred_compression: Mutex::new(SpiceCompression::Auto),
             inner: Mutex::new(None),
             frame_cb: Mutex::new(None),
             cursor_cb: Mutex::new(None),
             mouse_mode_cb: Mutex::new(None),
             session_cb: Mutex::new(None),
         })
+    }
+
+    /// Set preferred SPICE image compression before or during a session (#607).
+    pub fn set_preferred_compression(&self, compression: SpiceCompression) {
+        *self.preferred_compression.lock().unwrap() = compression;
+        let client_opt = self.inner.lock().unwrap().clone();
+        if let (Some(client), Some(wire)) = (client_opt, compression.to_wire()) {
+            let _ = self
+                .rt
+                .block_on(client.send_preferred_compression(PRIMARY_CHANNEL, wire));
+        }
     }
 
     pub fn set_frame_callback(&self, cb: Arc<dyn FrameCallback>) {
@@ -179,6 +221,10 @@ impl SpiceClient {
             if !pw.is_empty() {
                 self.rt.block_on(client.set_password(pw));
             }
+        }
+        let pref = *self.preferred_compression.lock().unwrap();
+        if let Some(wire) = pref.to_wire() {
+            self.rt.block_on(client.set_preferred_compression(Some(wire)));
         }
         let client = Arc::new(client);
 

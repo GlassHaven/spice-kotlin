@@ -162,6 +162,8 @@ pub struct ChannelConnection {
     connection_id: Option<u32>,
     next_serial: u64,
     handshake_complete: bool,
+    server_common_caps: Vec<u32>,
+    server_channel_caps: Vec<u32>,
 }
 
 /// Encrypt a password using RSA-OAEP with SHA-1
@@ -213,6 +215,8 @@ impl ChannelConnection {
             connection_id: None,
             next_serial: 1,
             handshake_complete: false,
+            server_common_caps: Vec::new(),
+            server_channel_caps: Vec::new(),
         })
     }
 
@@ -354,6 +358,8 @@ impl ChannelConnection {
             connection_id: None,
             next_serial: 1,
             handshake_complete: false,
+            server_common_caps: Vec::new(),
+            server_channel_caps: Vec::new(),
         })
     }
 
@@ -393,12 +399,42 @@ impl ChannelConnection {
         vec![]
     }
 
+    /// Whether the server advertised channel capability bit `cap` in `SpiceLinkReply`.
+    pub fn has_server_channel_cap(&self, cap: u32) -> bool {
+        let word = (cap / 32) as usize;
+        let bit = cap % 32;
+        self.server_channel_caps
+            .get(word)
+            .map(|w| (w & (1u32 << bit)) != 0)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_server_channel_caps_for_test(&mut self, caps: &[u32]) {
+        self.server_channel_caps = Self::encode_capabilities(caps);
+    }
+
     /// Get channel-specific capabilities
     fn get_channel_capabilities(&self) -> Vec<u32> {
-        // No channel caps: still-image decode only. Not advertising the
-        // streaming/codec caps keeps the server sending images we can decode
-        // rather than h264/vp8 video streams.
-        vec![]
+        match self.channel_type {
+            ChannelType::Display => {
+                // Advertise still-image LZ4 + preferred-compression control (#607)
+                // while omitting video streaming caps (h264/vp8/mjpeg) so the
+                // server sticks to still-image codecs we decode.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    vec![
+                        SPICE_DISPLAY_CAP_LZ4_COMPRESSION,
+                        SPICE_DISPLAY_CAP_PREF_COMPRESSION,
+                    ]
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    vec![SPICE_DISPLAY_CAP_PREF_COMPRESSION]
+                }
+            }
+            _ => vec![],
+        }
     }
 
     pub async fn handshake(&mut self) -> Result<()> {
@@ -552,9 +588,41 @@ impl ChannelConnection {
             })?;
 
             info!(
-                "Link reply: error={}, num_common_caps={}, num_channel_caps={}",
-                reply_data.error, reply_data.num_common_caps, reply_data.num_channel_caps
+                "Link reply: error={}, num_common_caps={}, num_channel_caps={}, caps_offset={}",
+                reply_data.error,
+                reply_data.num_common_caps,
+                reply_data.num_channel_caps,
+                reply_data.caps_offset
             );
+
+            // Parse server capability bitmaps starting at caps_offset inside link_data.
+            let mut off = reply_data.caps_offset as usize;
+            self.server_common_caps.clear();
+            self.server_channel_caps.clear();
+            for _ in 0..reply_data.num_common_caps {
+                if off + 4 > link_data.len() {
+                    break;
+                }
+                self.server_common_caps.push(u32::from_le_bytes([
+                    link_data[off],
+                    link_data[off + 1],
+                    link_data[off + 2],
+                    link_data[off + 3],
+                ]));
+                off += 4;
+            }
+            for _ in 0..reply_data.num_channel_caps {
+                if off + 4 > link_data.len() {
+                    break;
+                }
+                self.server_channel_caps.push(u32::from_le_bytes([
+                    link_data[off],
+                    link_data[off + 1],
+                    link_data[off + 2],
+                    link_data[off + 3],
+                ]));
+                off += 4;
+            }
 
             if reply_data.error == 0 {
                 // Server sent public key

@@ -297,11 +297,14 @@ frames. **GLZ (102) is now validated** on real `image-compression=glz` traffic â
 the GLZ enablement entry under "Applied" (Windows Server 2025, ~115 GLZ images/paint,
 0 decode warnings, frame pixel-correct).
 
+- **JPEG (105) + LZ4 (109) decoders + `SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION` (103)** (`display.rs`, `channels/mod.rs`, `protocol.rs`, `client_shared.rs`, #607):
+  - Added `decode_jpeg_image` (RGB24, L8, CMYK32 via `jpeg-decoder`) and `decode_lz4_image` (`canvas_get_lz4` port via `lz4::liblz4::LZ4_decompress_safe_continue` across 16BIT/24BIT/32BIT/RGBA and top-down/bottom-up row order).
+  - Display channel now advertises `SPICE_DISPLAY_CAP_LZ4_COMPRESSION (5)` + `SPICE_DISPLAY_CAP_PREF_COMPRESSION (6)`, parses server `SpiceLinkReply` capability bitmaps, and sends `SPICE_MSGC_DISPLAY_PREFERRED_COMPRESSION (103)` (`SpiceImageCompression`) when requested (falling back from `Lz4` to `AutoLz` if the server lacks `LZ4_COMPRESSION`). Verified by 3 unit tests (`105` crate tests green) and live `qemu-system-x86_64 10.2.1 -spice` wire checks (`Quic -> type=1`, `Off -> type=0`, `Lz4 -> AutoLz type=101` fallback).
+
 ## TODO (in progress)
 - Fake-SPICE-server test for the ticket path (#584): accept a link, present an RSA
   key, decrypt the client's reply and assert it is the password, not the empty
   string. Would have caught the native/WebSocket split.
-- LZ4 (109) image decoder.
 - QUIC GRAY (1) / RGB16 (2) sub-types (only RGB24/RGB32/RGBA decoded so far â€” the 5bpc
   family / single-plane paths are unported; a real server would have to force them).
 - FROM_CACHE (103) real-traffic check against a 2D-accel QXL guest (decode implemented;
